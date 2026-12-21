@@ -25,18 +25,26 @@ function decodeRegistryOutput(buffer) {
 
 function readRegistryKey(key) {
   return new Promise((resolve) => {
-    execFile(
-      "reg.exe",
-      ["query", key, "/s"],
-      { windowsHide: true, maxBuffer: 32 * 1024 * 1024, encoding: "buffer" },
-      (error, stdout) => {
-        if (error) {
-          resolve([]);
-          return;
+    // One retry: a transient reg.exe failure must not silently drop a whole root.
+    const attempt = (triesLeft) => {
+      execFile(
+        "reg.exe",
+        ["query", key, "/s"],
+        { windowsHide: true, maxBuffer: 32 * 1024 * 1024, encoding: "buffer" },
+        (error, stdout) => {
+          if (error) {
+            if (triesLeft > 0) {
+              attempt(triesLeft - 1);
+              return;
+            }
+            resolve([]);
+            return;
+          }
+          resolve(parseRegOutput(decodeRegistryOutput(stdout)));
         }
-        resolve(parseRegOutput(decodeRegistryOutput(stdout)));
-      }
-    );
+      );
+    };
+    attempt(1);
   });
 }
 

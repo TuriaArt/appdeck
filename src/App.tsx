@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Ban, Boxes, Clock3, LayoutGrid, Monitor, RotateCcw, SearchX } from "lucide-react";
+import { Ban, Boxes, Clock3, LayoutGrid, LayoutList, Monitor, RotateCcw, SearchX } from "lucide-react";
 import { ActionDialog, type PrototypeAction } from "./components/ActionDialog";
 import { AlternativesModal } from "./components/AlternativesModal";
 import { CardMenu } from "./components/CardMenu";
 import { CategoryFilters } from "./components/CategoryFilters";
 import { ElectronGuide } from "./components/ElectronGuide";
 import { ProgramCard } from "./components/ProgramCard";
+import { ProgramIcon } from "./components/ProgramIcon";
 import { ProgramModal } from "./components/ProgramModal";
 import { StatusBar } from "./components/StatusBar";
 import { Toast } from "./components/Toast";
@@ -78,6 +79,7 @@ export default function App() {
   const [alternativesProgram, setAlternativesProgram] = useState<Program | null>(null);
   const [uninstallProgram, setUninstallProgram] = useState<Program | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"cards" | "grid">("cards");
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const searchRef = useRef<HTMLInputElement>(null);
@@ -363,13 +365,28 @@ export default function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
   }, []);
 
-  // Electron: scan on startup so saved descriptions and screenshots are visible right after
-  // a restart. The ref keeps React StrictMode from scanning twice in development.
+  // Electron: open instantly with the cached index. A full registry scan runs
+  // only when nothing is cached yet or when the user presses «Обновить».
   const autoScanStarted = useRef(false);
   useEffect(() => {
     if (autoScanStarted.current || !window.appDeck?.scan) return;
     autoScanStarted.current = true;
-    void handleRefresh();
+    const cached = window.appDeck.currentRegistry;
+    if (!cached) {
+      void handleRefresh();
+      return;
+    }
+    cached()
+      .then((raw) => {
+        const next = toPrograms(raw as NativeProgram[]);
+        if (next.length) {
+          setCatalog(next);
+          setLastScan(new Date());
+        } else {
+          void handleRefresh();
+        }
+      })
+      .catch(() => void handleRefresh());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -409,6 +426,7 @@ export default function App() {
         sort={sort}
         onSortChange={setSort}
         onRefresh={() => void handleRefresh()}
+        onQuickLaunch={() => { void window.appDeck?.quickOpen?.(); }}
         scanning={scanning}
         total={catalog.length}
         onShowGuide={() => { setMenu(null); setGuideOpen(true); }}
@@ -483,6 +501,24 @@ export default function App() {
                 <button type="button" onClick={resetFilters} className="header-control flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[10px] font-medium text-slate-400"><RotateCcw className="h-2.5 w-2.5" />Сбросить</button>
               )}
               <span className="inline-flex h-7 items-center rounded-md border border-white/[0.07] bg-white/[0.025] px-2.5 text-[10px] tabular-nums text-slate-500">{results.length} {pluralizePrograms(results.length)}</span>
+              <div className="flex h-7 items-center overflow-hidden rounded-md border border-white/[0.07] bg-white/[0.025]" role="group" aria-label="Вид списка">
+                <button
+                  type="button"
+                  onClick={() => setViewMode("cards")}
+                  className={`flex h-full items-center px-2 transition ${viewMode === "cards" ? "bg-white/[0.08] text-slate-200" : "text-slate-500 hover:text-slate-300"}`}
+                  title="Подробные карточки"
+                >
+                  <LayoutList className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("grid")}
+                  className={`flex h-full items-center px-2 transition ${viewMode === "grid" ? "bg-white/[0.08] text-slate-200" : "text-slate-500 hover:text-slate-300"}`}
+                  title="Значки, как в Пуске"
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -500,6 +536,26 @@ export default function App() {
           )}
 
           {results.length > 0 ? (
+            viewMode === "grid" ? (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(92px,1fr))] gap-1">
+                {results.map((program) => (
+                  <button
+                    key={program.id}
+                    type="button"
+                    onClick={() => void launchProgram(program)}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setMenu({ program, anchor: event.currentTarget.getBoundingClientRect() });
+                    }}
+                    className="group flex flex-col items-center gap-2 rounded-lg px-1.5 py-3 text-center transition hover:bg-white/[0.06]"
+                    title={`${program.name} · клик запускает, правый клик — действия`}
+                  >
+                    <ProgramIcon plain name={program.name} icon={program.icon} className="h-10 w-10" />
+                    <span className="line-clamp-2 text-[10.5px] leading-[13px] text-slate-400 group-hover:text-slate-200">{program.name}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
               {results.map((program, index) => (
                 <ProgramCard
@@ -514,6 +570,7 @@ export default function App() {
                 />
               ))}
             </div>
+            )
           ) : (
             <div className="flex min-h-[340px] flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.09] bg-white/[0.012] px-6 py-16 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.035] text-slate-500"><SearchX className="h-5 w-5" /></div>

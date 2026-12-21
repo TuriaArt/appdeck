@@ -468,3 +468,11 @@ button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* Frameless Electron windows: marked regions drag the window, controls stay clickable. */
+.drag-region { -webkit-app-region: drag; }
+.drag-region :is(button, input, select, label, a, kbd, [role="menu"], [role="dialog"], [tabindex]) { -webkit-app-region: no-drag; }
+
+
+/* Quick launcher field: a faint dot grid instead of cell borders. */
+.quick-field { background-image: radial-gradient(rgba(203, 213, 225, 0.055) 1px, transparent 1px); background-size: 20px 20px; }

@@ -22,6 +22,15 @@ declare global {
       removeScreenshot: (programId: string) => Promise<AppDeckResult>;
       /** Fires when main rescans after an uninstall. Returns an unsubscribe function. */
       onRegistryUpdated: (callback: (programs: unknown[]) => void) => () => void;
+      /** Opens (or toggles) the compact quick-launch window. */
+      quickOpen: () => Promise<void>;
+      /** Hides the quick-launch window (callable from it). */
+      quickClose: () => Promise<void>;
+      /** Opens the full AppDeck window and hides the launcher. */
+      quickOpenMain: () => Promise<void>;
+      /** Last known index: instant list for the launcher, scans only when nothing is cached. */
+      currentRegistry: () => Promise<unknown[]>;
+      onQuickFocusSearch: (callback: () => void) => () => void;
       platform: string;
     };
   }

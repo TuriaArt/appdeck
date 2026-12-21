@@ -33,6 +33,18 @@ contextBridge.exposeInMainWorld("appDeck", {
     return () => ipcRenderer.removeListener("registry:updated", listener);
   },
 
+  // Compact launcher window: icon grid over the cached index, no rescan on open.
+  quickOpen: () => ipcRenderer.invoke("quick:open"),
+  quickClose: () => ipcRenderer.invoke("quick:close"),
+  quickOpenMain: () => ipcRenderer.invoke("quick:open-main"),
+  currentRegistry: () => ipcRenderer.invoke("registry:current"),
+  onQuickFocusSearch: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = () => callback();
+    ipcRenderer.on("quick:focus-search", listener);
+    return () => ipcRenderer.removeListener("quick:focus-search", listener);
+  },
+
   platform: process.platform,
 });
 

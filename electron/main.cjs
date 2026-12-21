@@ -3,11 +3,11 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } = require("electron");
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, net, protocol, screen, shell, Tray } = require("electron");
 const { execFile } = require("node:child_process");
 const { scanInstalledPrograms, uninstall } = require("./registry.cjs");
 const { DESCRIPTIONS, REPO_ALLOWLIST, mergeWithCatalog } = require("./catalog.cjs");
-const { attachIcons } = require("./icons.cjs");
+const { attachIcons, CACHE_VERSION: ICON_CACHE_VERSION } = require("./icons.cjs");
 const { overrideKeyFor, migrateOverrides, screenshotFileName } = require("./overrideKeys.cjs");
 
 const MEDIA_SCHEME = "appdeck-media";
@@ -121,7 +121,12 @@ function normalizeName(value) {
   return String(value ?? "").toLowerCase().replace(/[^a-zа-я0-9]/gi, "");
 }
 
-/** Finds a Start Menu shortcut whose name resembles the program name; returns its exe target. */
+/**
+ * Finds a Start Menu shortcut whose name resembles the program name.
+ * Returns { target, cwd }: the target exe (only when it is a real app, not a
+ * shim or an MSI icon stub) and the shortcut's working directory, which for
+ * MSI-installed apps points at the actual application folder.
+ */
 async function findShortcutTarget(programName) {
   const roots = [
     process.env.APPDATA ? path.join(process.env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs") : null,
@@ -146,21 +151,37 @@ async function findShortcutTarget(programName) {
   const matches = links.filter((link) => {
     if (/unins|uninstall/i.test(link)) return false;
     const base = normalizeName(path.basename(link, ".lnk"));
-    return base.includes(stem) || stem.includes(base);
+    // A non-latin shortcut name normalizes to "": it must never match everything.
+    if (!base) return false;
+    if (base === stem) return true;
+    // Substring matching only for reasonably long names ("A" would match every app).
+    return base.length >= 4 && (base.includes(stem) || stem.includes(base));
   });
 
+  // Icon stubs and shims live under the Windows folder and must not become the app executable.
+  const isSystemPath = (value) => {
+    const windowsDir = process.env.WINDIR || process.env.SystemRoot || "C:\\Windows";
+    return String(value ?? "").toLowerCase().startsWith(windowsDir.toLowerCase());
+  };
+
+  let cwd = null;
   for (const link of matches) {
     try {
-      const target = shell.readShortcutLink(link).target;
-      if (target && target.toLowerCase().endsWith(".exe") && fs.existsSync(target)) return target;
+      const shortcut = shell.readShortcutLink(link);
+      if (!cwd && shortcut.cwd && fs.existsSync(shortcut.cwd)) cwd = shortcut.cwd;
+      const target = shortcut.target;
+      if (target && target.toLowerCase().endsWith(".exe") && fs.existsSync(target) && !isSystemPath(target)) {
+        return { target, cwd: shortcut.cwd ?? cwd };
+      }
     } catch { /* broken or non-file shortcut */ }
   }
-  return null;
+  return cwd ? { target: null, cwd } : null;
 }
 
 /**
  * MSI-registered programs often have no InstallLocation/executable in the uninstall key.
- * Asks Windows Installer for the real folder, then falls back to the Start Menu shortcut.
+ * Asks Windows Installer for the real folder, then falls back to the Start Menu shortcut
+ * (its working directory included: MSI shortcuts point at icon stubs but know the app folder).
  * Results are cached: the answers never change between rescans.
  */
 async function enrichMissingPaths(programs) {
@@ -177,16 +198,21 @@ async function enrichMissingPaths(programs) {
       if (!info.location) info.shortcut = await findShortcutTarget(program.name);
       MSI_INFO_CACHE.set(code, info);
     }
+    const shortcut = info.shortcut;
     if (!hasLocation && info.location && fs.existsSync(info.location)) {
       program.installLocation = info.location;
+    } else if (!hasLocation && shortcut?.cwd && fs.existsSync(shortcut.cwd)) {
+      program.installLocation = shortcut.cwd;
     }
-    if (!hasExecutable && info.shortcut && fs.existsSync(info.shortcut)) {
-      program.executable = info.shortcut;
+    if (!hasExecutable && shortcut?.target && fs.existsSync(shortcut.target)) {
+      program.executable = shortcut.target;
     }
   }
   return programs;
 }
 let mainWindow = null;
+let quickWindow = null;
+let tray = null;
 /** Last scan result. Every IPC handler validates requests against this list. */
 let lastScan = [];
 /** Lazy cache of overrides.json: { [programId]: { description?, screenshot? } }. */
@@ -359,14 +385,57 @@ function registerMediaProtocol() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Index cache: quick launch opens instantly, without a registry scan  */
+/* ------------------------------------------------------------------ */
+
+function indexCacheFile() {
+  return path.join(app.getPath("userData"), "index-cache.json");
+}
+
+function saveIndexCache(list) {
+  try {
+    const file = indexCacheFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // Versioned payload: an icon-extraction change invalidates the whole cache.
+    fs.writeFileSync(file, JSON.stringify({ version: ICON_CACHE_VERSION, programs: list }), "utf8");
+  } catch {
+    // Cache is an optimization only; a failed write is not fatal.
+  }
+}
+
+function loadIndexCache() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(indexCacheFile(), "utf8"));
+    if (!parsed) return null;
+    // A cache from an older icon extraction is still a usable list: show it
+    // instantly and let a background rescan refresh icons.
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed.programs)) return parsed.programs;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Window + scan                                                       */
 /* ------------------------------------------------------------------ */
 
-function createWindow() {
+function iconFile() {
   // A packaged app keeps the icon in resources (extraResources); dev falls back to build/.
-  const windowIcon = fs.existsSync(path.join(process.resourcesPath, "icon.ico"))
-    ? path.join(process.resourcesPath, "icon.ico")
-    : path.join(__dirname, "../build/icon.ico");
+  const candidates = [
+    path.join(process.resourcesPath, "icon.ico"),
+    path.join(__dirname, "../build/icon.ico"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  // Nothing bundled: the executable's own icon still works for tray and windows.
+  return process.execPath;
+}
+
+function createWindow() {
+  const windowIcon = iconFile();
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -397,8 +466,135 @@ function createWindow() {
   });
 }
 
+/** Compact launcher: icon grid with a search field, no registry scan on open. */
+function quickPreferencesFile() {
+  return path.join(app.getPath("userData"), "quick-window.json");
+}
+
+function loadQuickBounds() {
+  try {
+    const bounds = JSON.parse(fs.readFileSync(quickPreferencesFile(), "utf8"));
+    if (Number.isFinite(bounds.x) && Number.isFinite(bounds.y) && Number.isFinite(bounds.width) && Number.isFinite(bounds.height)) {
+      return bounds;
+    }
+  } catch {
+    // First run: no saved geometry.
+  }
+  return null;
+}
+
+function saveQuickBounds(bounds) {
+  try {
+    fs.mkdirSync(path.dirname(quickPreferencesFile()), { recursive: true });
+    fs.writeFileSync(quickPreferencesFile(), JSON.stringify(bounds));
+  } catch {
+    // Geometry is a convenience only.
+  }
+}
+
+function createQuickWindow() {
+  if (quickWindow && !quickWindow.isDestroyed()) return quickWindow;
+
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const saved = loadQuickBounds();
+  const bounds = saved ?? {
+    width: Math.min(1720, Math.round(workArea.width * 0.9)),
+    height: Math.min(1280, Math.round(workArea.height * 0.9)),
+  };
+
+  quickWindow = new BrowserWindow({
+    ...bounds,
+    minWidth: 520,
+    minHeight: 420,
+    frame: false,
+    roundedCorners: true,
+    // Windows 11 system material behind the page: the Start-menu glass look.
+    backgroundMaterial: "acrylic",
+    backgroundColor: "#00000000",
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    show: false,
+    title: "AppDeck — быстрый запуск",
+    icon: iconFile(),
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  if (!saved) quickWindow.center();
+
+  const persistBounds = () => {
+    if (quickWindow && !quickWindow.isDestroyed()) saveQuickBounds(quickWindow.getBounds());
+  };
+  quickWindow.on("resize", persistBounds);
+  quickWindow.on("move", persistBounds);
+
+  if (process.env.VITE_DEV_SERVER_URL) {
+    quickWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}#quick`);
+  } else {
+    quickWindow.loadFile(path.join(__dirname, "../dist/index.html"), { hash: "quick" });
+  }
+
+  // The panel deliberately stays open when focus moves elsewhere: it is a
+  // launcher the user may keep on screen while opening several programs.
+  // While focused it floats above everything; after that it behaves like a
+  // normal window so opened apps are not covered.
+  quickWindow.on("focus", () => {
+    if (quickWindow && !quickWindow.isDestroyed()) quickWindow.setAlwaysOnTop(true);
+  });
+  quickWindow.on("blur", () => {
+    if (quickWindow && !quickWindow.isDestroyed()) quickWindow.setAlwaysOnTop(false);
+  });
+  quickWindow.on("show", () => {
+    if (quickWindow && !quickWindow.isDestroyed()) quickWindow.webContents.send("quick:focus-search");
+  });
+  quickWindow.on("closed", () => {
+    quickWindow = null;
+  });
+  return quickWindow;
+}
+
+function showQuickWindow() {
+  const win = createQuickWindow();
+  // Foreground rights belong to whoever received the click; ask Windows to
+  // hand focus over anyway, otherwise the panel shows without keyboard focus.
+  app.focus({ steal: true });
+  win.show();
+  win.focus();
+  // Focus can be denied while another process owns the foreground; retry once.
+  setTimeout(() => {
+    if (win && !win.isDestroyed() && win.isVisible()) win.focus();
+  }, 150);
+}
+
+function toggleQuickWindow() {
+  const win = createQuickWindow();
+  if (win.isVisible()) {
+    win.hide();
+    return;
+  }
+  showQuickWindow();
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 function assertTrustedSender(event) {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
+    throw new Error("Недоверенный источник команды");
+  }
+}
+
+/** Commands available from both the main and the quick-launch window. */
+function assertKnownSender(event) {
+  const fromMain = mainWindow && event.sender === mainWindow.webContents;
+  const fromQuick = quickWindow && !quickWindow.isDestroyed() && event.sender === quickWindow.webContents;
+  if (!fromMain && !fromQuick) {
     throw new Error("Недоверенный источник команды");
   }
 }
@@ -413,7 +609,22 @@ async function runScan() {
   migrateLegacyOverrides(scanned);
   const withIcons = await attachIcons(scanned);
   lastScan = withIcons.map(applyOverrides);
+  saveIndexCache(lastScan);
   return lastScan;
+}
+
+let scanInFlight = null;
+
+/** One scan at a time: concurrent callers share the same promise. */
+function startScanOnce() {
+  if (!scanInFlight) {
+    scanInFlight = runScan()
+      .catch(() => lastScan)
+      .finally(() => {
+        scanInFlight = null;
+      });
+  }
+  return scanInFlight;
 }
 
 /**
@@ -464,7 +675,7 @@ ipcMain.handle("registry:scan", async (event) => {
 });
 
 ipcMain.handle("app:launch", async (event, programId) => {
-  assertTrustedSender(event);
+  assertKnownSender(event);
   const program = findScanned((entry) => entry.id === programId);
   if (!program) return { ok: false, error: NOT_IN_INDEX };
 
@@ -687,14 +898,109 @@ ipcMain.handle("app:remove-screenshot", async (event, programId) => {
   return { ok: true };
 });
 
-app.whenReady().then(() => {
-  registerMediaProtocol();
-  createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+ipcMain.handle("quick:open", (event) => {
+  assertKnownSender(event);
+  toggleQuickWindow();
+});
+
+ipcMain.handle("quick:close", (event) => {
+  if (quickWindow && !quickWindow.isDestroyed() && event.sender === quickWindow.webContents) {
+    quickWindow.hide();
+  }
+});
+
+ipcMain.handle("quick:open-main", (event) => {
+  assertKnownSender(event);
+  if (quickWindow && !quickWindow.isDestroyed()) quickWindow.hide();
+  showMainWindow();
+});
+
+// The launcher shows the last known list instantly; a scan only runs when nothing is cached.
+ipcMain.handle("registry:current", async (event) => {
+  assertKnownSender(event);
+  if (lastScan.length) return lastScan;
+  const cached = loadIndexCache();
+  if (cached) {
+    lastScan = cached;
+    // Refresh in the background; the panel updates itself when the scan ends.
+    startScanOnce().then((fresh) => {
+      if (quickWindow && !quickWindow.isDestroyed()) quickWindow.webContents.send("registry:updated", fresh);
+    });
+    return cached;
+  }
+  return startScanOnce();
+});
+
+function autoStartEnabled() {
+  return app.getLoginItemSettings({ args: ["--hidden"] }).openAtLogin;
+}
+
+function setAutoStart(enabled) {
+  app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
+}
+
+function trayTemplate() {
+  return [
+    { label: "Быстрый запуск", click: toggleQuickWindow },
+    { label: "AppDeck", click: showMainWindow },
+    { type: "separator" },
+    {
+      label: "Запускать при входе в Windows",
+      type: "checkbox",
+      checked: autoStartEnabled(),
+      click: (item) => {
+        setAutoStart(item.checked);
+        if (tray) tray.setContextMenu(Menu.buildFromTemplate(trayTemplate()));
+      },
+    },
+    { type: "separator" },
+    { label: "Выход", click: () => app.quit() },
+  ];
+}
+
+function createTray() {
+  try {
+    tray = new Tray(iconFile());
+    tray.setToolTip("AppDeck");
+    tray.on("click", toggleQuickWindow);
+    tray.setContextMenu(Menu.buildFromTemplate(trayTemplate()));
+  } catch {
+    // The tray is optional: some shells do not expose it.
+  }
+}
+
+// A second launch focuses the existing instance instead of starting another one.
+// Everything else lives inside the lock branch: after app.quit() the ready
+// event could still fire and briefly create a window that dies with the process.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    showQuickWindow();
   });
+
+  app.whenReady().then(() => {
+    registerMediaProtocol();
+    createTray();
+    // Global launcher shortcut; if another app owns it, registration just fails.
+    globalShortcut.register("Ctrl+Alt+Space", toggleQuickWindow);
+
+    // Normal launches open the launcher itself; autostart at login stays in the tray.
+    if (!process.argv.includes("--hidden")) {
+      showQuickWindow();
+    }
+
+    app.on("activate", () => {
+      toggleQuickWindow();
+    });
+  });
+}
+
+app.on("will-quit", () => {
+  globalShortcut.unregisterAll();
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  // Windows: the app lives in the tray; quitting happens from its menu.
+  if (process.platform === "darwin" || !tray) app.quit();
 });

@@ -1,4 +1,4 @@
-import { Boxes, ChevronDown, Code2, RefreshCw, Search, Sparkles } from "lucide-react";
+import { Boxes, ChevronDown, Code2, RefreshCw, Search, Sparkles, Zap } from "lucide-react";
 import type { RefObject } from "react";
 import { SORT_OPTIONS, type SortMode } from "../data/catalog";
 import { cn } from "../utils/cn";
@@ -11,6 +11,7 @@ interface TopBarProps {
   sort: SortMode;
   onSortChange: (value: SortMode) => void;
   onRefresh: () => void;
+  onQuickLaunch: () => void;
   scanning: boolean;
   total: number;
   onShowGuide: () => void;
@@ -31,6 +32,7 @@ export function TopBar({
   sort,
   onSortChange,
   onRefresh,
+  onQuickLaunch,
   scanning,
   total,
   onShowGuide,
@@ -45,7 +47,7 @@ export function TopBar({
   onNotify,
 }: TopBarProps) {
   return (
-    <header className="glass-header sticky top-0 z-40">
+    <header className="glass-header drag-region sticky top-0 z-40">
       <div className="mx-auto flex max-w-[1680px] flex-wrap items-center gap-x-2.5 gap-y-2 px-4 py-3 sm:px-6 xl:px-8">
         <div className="flex items-center gap-3">
           <div className="brand-mark flex h-10 w-10 items-center justify-center rounded-[13px] text-white">
@@ -73,6 +75,16 @@ export function TopBar({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2 md:ml-4 md:flex-1 md:flex-nowrap">
+          <button
+            type="button"
+            onClick={onQuickLaunch}
+            className="header-control order-2 flex h-9 items-center gap-2 rounded-[10px] px-3 text-[12px] font-medium text-slate-300"
+            title="Быстрый запуск (Ctrl+Alt+Space)"
+          >
+            <Zap className="h-[15px] w-[15px] text-amber-300/80" />
+            <span className="hidden xl:inline">Быстрый запуск</span>
+          </button>
+
           <button
             type="button"
             onClick={onRefresh}

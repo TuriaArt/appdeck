@@ -8,10 +8,15 @@ interface ProgramIconProps {
   icon?: string | null;
   className?: string;
   accent?: string;
+  /** True icon at full size without the tinted wrapper (launcher grids). */
+  plain?: boolean;
 }
 
 /** Real app icon when available, otherwise the first letter of the name. */
-export function ProgramIcon({ name, icon, className, accent }: ProgramIconProps) {
+export function ProgramIcon({ name, icon, className, accent, plain }: ProgramIconProps) {
+  if (plain && icon) {
+    return <img src={icon} alt="" draggable={false} className={cn("object-contain", className)} />;
+  }
   return (
     <span
       className={cn("program-icon overflow-hidden", className)}

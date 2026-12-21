@@ -133,14 +133,15 @@ assert.ok(dialogCalls.length > 0 && dialogCalls.every((call) => call === "dialog
 // --- IPC surface: every handler validates the sender; window hardening is intact
 const preloadSrc = fs.readFileSync(path.join(__dirname, "../electron/preload.cjs"), "utf8");
 const CHANNELS = [
-  "registry:scan", "app:launch", "app:reveal", "app:web-search", "app:open-external", "app:uninstall",
-  "app:find-alternatives", "app:update-description", "app:choose-screenshot", "app:remove-screenshot",
+  "registry:scan", "registry:current", "app:launch", "app:reveal", "app:web-search", "app:open-external",
+  "app:uninstall", "app:find-alternatives", "app:update-description", "app:choose-screenshot",
+  "app:save-screenshot-clipboard", "app:remove-screenshot", "quick:open", "quick:close", "quick:open-main",
 ];
 const handlerStarts = [...mainSrc.matchAll(/ipcMain\.handle\("([^"]+)"/g)].map((match) => ({ channel: match[1], index: match.index }));
 assert.deepStrictEqual(handlerStarts.map((item) => item.channel).sort(), [...CHANNELS].sort(), "unexpected set of IPC channels");
 handlerStarts.forEach((item, position) => {
   const body = mainSrc.slice(item.index, handlerStarts[position + 1]?.index ?? mainSrc.length);
-  assert.ok(body.includes("assertTrustedSender(event)"), `${item.channel} must validate the sender`);
+  assert.ok(/assert(Trusted|Known)Sender\(event\)|event\.sender === quickWindow\.webContents/.test(body), `${item.channel} must validate the sender`);
 });
 assert.ok(/contextIsolation: true/.test(mainSrc) && /nodeIntegration: false/.test(mainSrc) && /sandbox: true/.test(mainSrc), "window hardening");
 assert.ok(!/webSecurity\s*:/.test(mainSrc), "webSecurity must stay at its default (enabled)");
